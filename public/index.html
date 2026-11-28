@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Shivansh Battle Arena</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin:0; background:#080d1b; color:#eef3ff; font-family:Arial,sans-serif; overflow:hidden; }
+    #game { position:fixed; inset:0; }
+    #panel { position:fixed; z-index:5; top:12px; left:12px; right:12px; display:flex; justify-content:space-between; gap:10px; pointer-events:none; }
+    .glass { background:#111b31df; border:1px solid #35456b; border-radius:12px; padding:10px 13px; box-shadow:0 8px 28px #0006; }
+    #stats { font-size:13px; line-height:1.6; }
+    #notice { position:fixed; z-index:6; top:90px; left:50%; transform:translateX(-50%); max-width:90vw; text-align:center; }
+    #join { position:fixed; z-index:10; inset:0; display:grid; place-items:center; background:linear-gradient(135deg,#071020ee,#151038ee); padding:18px; }
+    #joinCard { width:min(420px,100%); padding:24px; background:#111a30; border:1px solid #44547c; border-radius:20px; box-shadow:0 20px 70px #0009; }
+    h1 { margin:0 0 8px; font-size:27px; letter-spacing:1px; }
+    p { color:#b9c5df; line-height:1.5; }
+    input,select,button { width:100%; padding:13px; border-radius:10px; border:1px solid #46577f; background:#0a1224; color:white; margin-top:10px; font-size:16px; }
+    button { background:linear-gradient(90deg,#5548e8,#1388d8); border:0; font-weight:bold; cursor:pointer; }
+    #controls { position:fixed; z-index:5; bottom:18px; left:18px; display:grid; grid-template-columns:52px 52px 52px; grid-template-rows:52px 52px; gap:5px; }
+    #controls button { margin:0; padding:0; background:#152548dd; border:1px solid #7086b9; touch-action:none; }
+    #controls .up { grid-column:2; } #controls .left { grid-column:1; grid-row:2; }
+    #controls .down { grid-column:2; grid-row:2; } #controls .right { grid-column:3; grid-row:2; }
+    #hint { position:fixed; z-index:4; bottom:18px; right:18px; max-width:48%; font-size:12px; text-align:right; }
+    @media (min-width:800px) { #controls { opacity:.55; } }
+  </style>
+</head>
+<body>
+  <div id="game"></div>
+  <div id="panel">
+    <div class="glass"><b>SHIVANSH BATTLE ARENA</b><div id="roomLabel">Not connected</div></div>
+    <div class="glass" id="stats">Players: 0 / 100<br>Mode: —<br>Team: —</div>
+  </div>
+  <div class="glass" id="notice" hidden></div>
+
+  <section id="join">
+    <div id="joinCard">
+      <h1>SHIVANSH BATTLE ARENA</h1>
+      <p>Online 3D arena starter. Join other players in a friendly movement-and-checkpoint challenge.</p>
+      <input id="playerName" maxlength="16" placeholder="Your player name" value="Player">
+      <input id="roomId" maxlength="20" placeholder="Room name" value="main">
+      <select id="mode"><option value="solo">Solo mode</option><option value="team">Team mode</option></select>
+      <button id="joinBtn">JOIN ARENA</button>
+      <p id="error" role="status"></p>
+    </div>
+  </section>
+
+  <div id="controls" aria-label="Touch movement controls">
+    <button class="up" data-dir="up">▲</button>
+    <button class="left" data-dir="left">◀</button>
+    <button class="down" data-dir="down">▼</button>
+    <button class="right" data-dir="right">▶</button>
+  </div>
+  <div id="hint" class="glass">PC: WASD / Arrow keys<br>Mobile: touch arrows<br>Move around and explore the arena</div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module">
+    import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
+
+    const socket = io();
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x09162a);
+    scene.fog = new THREE.Fog(0x09162a, 35, 100);
+
+    const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.1, 200);
+    camera.position.set(0, 13, 17);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.shadowMap.enabled = true;
+    document.getElementById("game").appendChild(renderer.domElement);
+
+    scene.add(new THREE.HemisphereLight(0xbad8ff, 0x24304a, 2));
+    const sun = new THREE.DirectionalLight(0xffffff, 2);
+    sun.position.set(12, 25, 10); sun.castShadow = true; scene.add(sun);
+
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(110,110), new THREE.MeshStandardMaterial({color:0x243c3b, roughness:1}));
+    ground.rotation.x = -Math.PI/2; ground.receiveShadow = true; scene.add(ground);
+
+    const grid = new THREE.GridHelper(100, 50, 0x3d8a88, 0x31505b);
+    grid.position.y = 0.02; scene.add(grid);
+
+    // Decorative, non-combat arena landmarks.
+    for (let i=0;i<24;i++) {
+      const a = i*Math.PI*2/24, r = 30 + (i%3)*4;
+      const mesh = new THREE.Mesh(new THREE.CylinderGeometry(1.2,1.8,5,7), new THREE.MeshStandardMaterial({color:i%2?0x526c91:0x5d806e}));
+      mesh.position.set(Math.cos(a)*r,2.5,Math.sin(a)*r); mesh.castShadow=true; scene.add(mesh);
+    }
+
+    const playerMeshes = new Map();
+    const myId = () => socket.id;
+    let myPos = new THREE.Vector3(0,0,0);
+    let joined = false;
+    const keys = {};
+    const touch = {up:false,down:false,left:false,right:false};
+    let lastSend = 0;
+
+    function makePlayer(color=0x48d7ff) {
+      const group = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.48,0.9,4,8), new THREE.MeshStandardMaterial({color, roughness:.65}));
+      body.position.y=1.05; body.castShadow=true; group.add(body);
+      const head = new THREE.Mesh(new THREE.SphereGeometry(.34,12,10), new THREE.MeshStandardMaterial({color:0xffd4b0}));
+      head.position.y=1.95; head.castShadow=true; group.add(head);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(.72,.045,6,24), new THREE.MeshBasicMaterial({color}));
+      ring.rotation.x=Math.PI/2; ring.position.y=.08; group.add(ring);
+      scene.add(group); return group;
+    }
+
+    function setPlayers(players) {
+      const keep = new Set(players.map(p=>p.id));
+      for (const [id,obj] of playerMeshes) if (!keep.has(id)) { scene.remove(obj.mesh); playerMeshes.delete(id); }
+      for (const p of players) {
+        let obj = playerMeshes.get(p.id);
+        if (!obj) {
+          const isMe = p.id === myId();
+          obj = { mesh: makePlayer(isMe ? 0x4de1ff : (p.team==="Orange"?0xffa34d:0x8d83ff)), name:p.name };
+          playerMeshes.set(p.id,obj);
+        }
+        obj.mesh.position.set(p.x,0,p.z);
+      }
+      document.getElementById("stats").innerHTML = `Players: ${players.length} / 100<br>Mode: ${document.getElementById("mode").value}<br>Team: ${players.find(p=>p.id===myId())?.team || "—"}`;
+    }
+
+    socket.on("playersUpdate", setPlayers);
+    socket.on("playerMoved", p => {
+      const obj = playerMeshes.get(p.id);
+      if (obj && p.id !== myId()) obj.mesh.position.set(p.x,0,p.z);
+    });
+    socket.on("notice", msg => {
+      const n=document.getElementById("notice"); n.textContent=msg; n.hidden=false;
+      clearTimeout(window.noticeTimer); window.noticeTimer=setTimeout(()=>n.hidden=true,2200);
+    });
+
+    document.getElementById("joinBtn").onclick = () => {
+      socket.emit("joinGame", {
+        name:document.getElementById("playerName").value,
+        mode:document.getElementById("mode").value,
+        roomId:document.getElementById("roomId").value
+      }, result => {
+        if (!result.ok) { document.getElementById("error").textContent=result.error; return; }
+        joined=true;
+        document.getElementById("join").style.display="none";
+        document.getElementById("roomLabel").textContent=`Room: ${result.roomId} • Team: ${result.team}`;
+      });
+    };
+
+    addEventListener("keydown",e=>{ keys[e.key.toLowerCase()]=true; });
+    addEventListener("keyup",e=>{ keys[e.key.toLowerCase()]=false; });
+    document.querySelectorAll("#controls button").forEach(btn=>{
+      const dir=btn.dataset.dir;
+      const on= e=>{e.preventDefault();touch[dir]=true;};
+      const off= e=>{e.preventDefault();touch[dir]=false;};
+      btn.addEventListener("pointerdown",on);
+      btn.addEventListener("pointerup",off);
+      btn.addEventListener("pointerleave",off);
+      btn.addEventListener("pointercancel",off);
+    });
+
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt=Math.min(clock.getDelta(),.05);
+      if (joined) {
+        let dx=0,dz=0;
+        if(keys.w||keys.arrowup||touch.up) dz-=1;
+        if(keys.s||keys.arrowdown||touch.down) dz+=1;
+        if(keys.a||keys.arrowleft||touch.left) dx-=1;
+        if(keys.d||keys.arrowright||touch.right) dx+=1;
+        const len=Math.hypot(dx,dz)||1;
+        myPos.x += (dx/len)*8*dt;
+        myPos.z += (dz/len)*8*dt;
+        myPos.x=Math.max(-48,Math.min(48,myPos.x));
+        myPos.z=Math.max(-48,Math.min(48,myPos.z));
+        const me=playerMeshes.get(myId());
+        if(me) me.mesh.position.set(myPos.x,0,myPos.z);
+        camera.position.lerp(new THREE.Vector3(myPos.x,13,myPos.z+17),.08);
+        camera.lookAt(myPos.x,0,myPos.z);
+        if(performance.now()-lastSend>70) {
+          socket.emit("move",{x:myPos.x,z:myPos.z}); lastSend=performance.now();
+        }
+      }
+      renderer.render(scene,camera);
+    }
+    animate();
+
+    addEventListener("resize",()=>{
+      camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth,innerHeight);
+    });
+  </script>
+</body>
+</html>
