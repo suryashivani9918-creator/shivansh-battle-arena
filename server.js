@@ -9,6 +9,12 @@ const io = new Server(server, { cors: { origin: "*" } });
 const PORT = process.env.PORT || 3000;
 const ROOM_LIMIT = 100;
 const ARENA_LIMIT = 48;
+const MAX_HEALTH = 100;
+const SHOT_DAMAGE = 25;
+const SHOT_RANGE = 18;
+const SHOT_ARC_COS = Math.cos((26 * Math.PI) / 180); // ~26 degree half-angle aim cone
+const SHOT_COOLDOWN_MS = 420;
+const RESPAWN_MS = 3000;
 const rooms = new Map();
 
 app.use(express.static("public"));
@@ -21,8 +27,19 @@ function getRoom(roomId) {
 
 function publicPlayers(room) {
   return [...room.values()].map(p => ({
-    id: p.id, name: p.name, x: p.x, z: p.z, team: p.team
+    id: p.id, name: p.name, x: p.x, z: p.z, angle: p.angle,
+    team: p.team, health: p.health, alive: p.alive
   }));
+}
+
+function respawnPlayer(room, roomId, p) {
+  if (!rooms.get(roomId) || !room.has(p.id)) return;
+  p.health = MAX_HEALTH;
+  p.alive = true;
+  p.x = (Math.random() - 0.5) * 20;
+  p.z = (Math.random() - 0.5) * 20;
+  io.to(roomId).emit("playersUpdate", publicPlayers(room));
+  io.to(roomId).emit("notice", `${p.name} respawned`);
 }
 
 io.on("connection", socket => {
@@ -41,7 +58,8 @@ io.on("connection", socket => {
       id: socket.id, name: cleanName,
       x: (Math.random() - 0.5) * 20,
       z: (Math.random() - 0.5) * 20,
-      team, lastMoveAt: Date.now()
+      angle: 0, team, health: MAX_HEALTH, alive: true,
+      lastMoveAt: Date.now(), lastShotAt: 0
     };
 
     room.set(socket.id, player);
@@ -59,7 +77,7 @@ io.on("connection", socket => {
     if (!roomId || !Number.isFinite(x) || !Number.isFinite(z)) return;
     const room = rooms.get(roomId);
     const p = room && room.get(socket.id);
-    if (!p) return;
+    if (!p || !p.alive) return;
 
     const now = Date.now();
     const dt = Math.min((now - p.lastMoveAt) / 1000, 0.15);
@@ -71,11 +89,49 @@ io.on("connection", socket => {
       x = p.x + dx * scale;
       z = p.z + dz * scale;
     }
+    if (distance > 0.02) p.angle = Math.atan2(dx, dz);
 
     p.x = Math.max(-ARENA_LIMIT, Math.min(ARENA_LIMIT, x));
     p.z = Math.max(-ARENA_LIMIT, Math.min(ARENA_LIMIT, z));
     p.lastMoveAt = now;
-    socket.to(roomId).emit("playerMoved", { id: p.id, x: p.x, z: p.z });
+    socket.to(roomId).emit("playerMoved", { id: p.id, x: p.x, z: p.z, angle: p.angle });
+  });
+
+  // Simple hitscan "tag" shot: a narrow forward cone, server-authoritative range and cooldown.
+  socket.on("shoot", () => {
+    const roomId = socket.data.roomId;
+    if (!roomId) return;
+    const room = rooms.get(roomId);
+    const p = room && room.get(socket.id);
+    if (!p || !p.alive) return;
+
+    const now = Date.now();
+    if (now - p.lastShotAt < SHOT_COOLDOWN_MS) return;
+    p.lastShotAt = now;
+
+    io.to(roomId).emit("shotFired", { id: p.id, x: p.x, z: p.z, angle: p.angle });
+
+    let best = null, bestDist = Infinity;
+    for (const target of room.values()) {
+      if (target.id === p.id || !target.alive) continue;
+      const tx = target.x - p.x, tz = target.z - p.z;
+      const dist = Math.hypot(tx, tz);
+      if (dist < 0.05 || dist > SHOT_RANGE) continue;
+      const ndx = tx / dist, ndz = tz / dist;
+      const dot = ndx * Math.sin(p.angle) + ndz * Math.cos(p.angle);
+      if (dot >= SHOT_ARC_COS && dist < bestDist) { best = target; bestDist = dist; }
+    }
+
+    if (!best) return;
+    best.health = Math.max(0, best.health - SHOT_DAMAGE);
+    io.to(roomId).emit("playerHit", { id: best.id, health: best.health, alive: best.health > 0, by: p.id });
+
+    if (best.health <= 0) {
+      best.alive = false;
+      io.to(roomId).emit("notice", `${p.name} eliminated ${best.name}`);
+      io.to(roomId).emit("playersUpdate", publicPlayers(room));
+      setTimeout(() => respawnPlayer(room, roomId, best), RESPAWN_MS);
+    }
   });
 
   socket.on("disconnect", () => {
