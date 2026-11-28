@@ -1,0 +1,12 @@
+{
+  "name": "shivansh-battle-arena",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A safe real-time multiplayer 3D arena starter for up to 100 connected players per room.",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "dependencies": {
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  }
+}
